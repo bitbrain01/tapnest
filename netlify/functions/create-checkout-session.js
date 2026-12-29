@@ -20,8 +20,16 @@
 //   ],
 //   user_id: "..." | null,         // null for guest checkout
 //   guest_email: "..." | null,
-//   referral_code: "sarah" | null  // optional sales-rep / campaign code (?ref=sarah)
+//   referral_code: "sarah" | null, // optional sales-rep / campaign code (?ref=sarah)
+//   fulfillment_method: "ship" | "pickup", // optional, default "ship"
+//                                  // "pickup" = free local pickup, no address collected
+//   ship_region: "domestic" | "international" // optional, default "domestic" (US/CA)
 // }
+//
+// Shipping: orders over $60.00 (items + customization fees) get free standard
+// shipping; otherwise Standard $4.99 (US/CA). International orders (GB, AU, NZ,
+// DE, FR, IT, ES, NL, IE) only get the International $19.99 rate.
+// Run fulfillment_method.sql BEFORE deploying this file.
 //
 // All prices are computed HERE from the database. Prices sent by the
 // client are never trusted.
@@ -47,6 +55,42 @@ const CORS_HEADERS = {
 };
 
 const MAX_CUSTOM_TEXT_LENGTH = 100;
+
+// ---------- Shipping & pickup ----------
+// Free standard shipping when the order total (items + customization fees,
+// before any promo code) is OVER this amount. Change the number to change the
+// threshold. 6000 = $60.00, so exactly $60.00 still pays shipping.
+const FREE_SHIPPING_OVER_CENTS = 6000;
+
+// Stripe shipping rates created in the Stripe Dashboard (these are the ones
+// that were already in use).
+const STANDARD_SHIPPING_RATE = "shr_1UZJ1IAH5IBqy52ngupmCa2Z";      // Standard $4.99
+const INTERNATIONAL_SHIPPING_RATE = "shr_1UZJ2fAH5IBqy52nXalLaaOl"; // International $19.99
+
+// Two shipping regions. The buyer picks one on the cart page and the server
+// only offers the matching countries and rate, so an international buyer can
+// never get the domestic fee (Stripe itself rejects an address outside the
+// allowed list). Move a country between the lists to change its rate.
+const DOMESTIC_COUNTRIES = ["US", "CA"];                                      // Standard $4.99 / free over $60
+const INTERNATIONAL_COUNTRIES = ["GB", "AU", "NZ", "DE", "FR", "IT", "ES", "NL", "IE"]; // International $19.99
+
+// Where pickup happens. Change it WITHOUT touching code: set the Netlify
+// environment variable PICKUP_LOCATION (for example "Haymarket, Virginia"),
+// then redeploy. If the variable is not set, it falls back to Woodbridge.
+// Keep it to a town or area. The exact meeting spot is sent to the buyer by
+// email, so no street address appears on the public checkout page.
+const PICKUP_LOCATION = (process.env.PICKUP_LOCATION || "").trim().slice(0, 80) || "Woodbridge, Virginia";
+
+// What the buyer sees on the Stripe page for a pickup order.
+const PICKUP_MESSAGE =
+  `Free local pickup in ${PICKUP_LOCATION}. We will email you the pickup details once your order is ready.`;
+
+// "ship" (default) or "pickup". Anything else is treated as "ship".
+const cleanFulfillment = (raw) => (raw === "pickup" ? "pickup" : "ship");
+
+// "domestic" (default) or "international". Anything else is treated as "domestic".
+const cleanRegion = (raw) => (raw === "international" ? "international" : "domestic");
+
 // ---------- Referral codes (?ref=sarah) ----------
 // The code comes from a URL, so it is untrusted text. Three layers:
 //  1. Format: lower-case letters, numbers, dash, underscore, max 40 characters.
@@ -127,6 +171,8 @@ exports.handler = async (event) => {
 
     const { cart, user_id, guest_email, referral_code } = body;
     const referralCode = await resolveReferral(referral_code);
+    const fulfillment = cleanFulfillment(body.fulfillment_method);
+    const region = cleanRegion(body.ship_region);
 
     if (!Array.isArray(cart) || cart.length === 0) {
       return fail(400, "Cart is empty");
@@ -313,7 +359,8 @@ exports.handler = async (event) => {
         guest_email: guest_email ?? null,
         status: "pending",
         subtotal_usd: subtotalCents / 100,
-        total_usd: subtotalCents / 100, // add shipping here later if needed
+        total_usd: subtotalCents / 100, // items only; shipping is chosen and charged on the Stripe page
+        fulfillment_method: fulfillment, // 'ship' or 'pickup' (needs the fulfillment SQL run first)
         ...(referralCode ? { referral_code: referralCode } : {}),
       })
       .select()
@@ -330,23 +377,53 @@ exports.handler = async (event) => {
     }
 
     // ---------- Create the Stripe Checkout Session ----------
+    // Shipping part of the session depends on the buyer's choice, decided here
+    // on the server from the real subtotal (never from the browser).
+    let shippingParams;
+    if (fulfillment === "pickup") {
+      // Free local pickup: no address is collected and nothing is shipped.
+      shippingParams = {
+        custom_text: { submit: { message: PICKUP_MESSAGE } },
+      };
+    } else if (region === "international") {
+      // International: only the international rate. No free-shipping offer.
+      shippingParams = {
+        shipping_address_collection: { allowed_countries: INTERNATIONAL_COUNTRIES },
+        shipping_options: [{ shipping_rate: INTERNATIONAL_SHIPPING_RATE }], // International $19.99
+      };
+    } else {
+      // Domestic: free standard shipping over the threshold, otherwise Standard $4.99.
+      const freeShipping = subtotalCents > FREE_SHIPPING_OVER_CENTS;
+      shippingParams = {
+        shipping_address_collection: { allowed_countries: DOMESTIC_COUNTRIES },
+        shipping_options: [
+          freeShipping
+            ? {
+                shipping_rate_data: {
+                  type: "fixed_amount",
+                  fixed_amount: { amount: 0, currency: "usd" },
+                  display_name: "Free standard shipping (orders over $60)",
+                },
+              }
+            : { shipping_rate: STANDARD_SHIPPING_RATE },        // Standard $4.99
+        ],
+      };
+    }
+
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
-      allow_promotion_codes: true, // <--- ADD THIS LINE
+      allow_promotion_codes: true,
       line_items: lineItems,
       customer_email: guest_email ?? undefined,
       success_url: `${process.env.SHOP_URL}/orders/${order.id}?success=true`,
       cancel_url: `${process.env.SHOP_URL}/cart?cancelled=true`,
-      shipping_address_collection: { 
-        allowed_countries: [
-          "US", "CA", "GB", "AU", "NZ", "DE", "FR", "IT", "ES", "NL", "IE"
-        ] 
+      ...shippingParams,
+      metadata: {
+        order_id: order.id,
+        fulfillment_method: fulfillment,
+        ship_region: fulfillment === "ship" ? region : "none",
+        ...(referralCode ? { referral_code: referralCode } : {}),
       },
-      shipping_options: [
-        { shipping_rate: "shr_1UZJ1IAH5IBqy52ngupmCa2Z" }, // Standard $4.99
-        { shipping_rate: "shr_1UZJ2fAH5IBqy52nXalLaaOl" }, // International $19.99
-      ],
-      metadata: { order_id: order.id, ...(referralCode ? { referral_code: referralCode } : {}) },
     });
 
     return {
